@@ -276,7 +276,7 @@ impl Header for Timeout {
         let value = one(values)?;
         let mut v = Vec::new();
         let words = value.to_str().map_err(map_invalid)?.split(',');
-        for word in words {
+        for word in words.map(str::trim) {
             let w = match word {
                 "Infinite" => DavTimeout::Infinite,
                 _ if word.starts_with("Second-") => {
@@ -297,7 +297,7 @@ impl Header for Timeout {
     where
         E: Extend<HeaderValue>,
     {
-        let mut first = false;
+        let mut first = true;
         let mut value = String::new();
         for s in &self.0 {
             if !first {
@@ -979,5 +979,19 @@ mod tests {
                 "expected {invalid_val:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn timeout_list() {
+        let value = HeaderValue::from_static("Infinite, Second-4100000000");
+        let timeout = Timeout::decode(&mut std::iter::once(&value)).unwrap();
+        assert_eq!(
+            timeout.0,
+            [DavTimeout::Infinite, DavTimeout::Seconds(4_100_000_000)]
+        );
+
+        let mut encoded = Vec::new();
+        timeout.encode(&mut encoded);
+        assert_eq!(encoded, [value]);
     }
 }
