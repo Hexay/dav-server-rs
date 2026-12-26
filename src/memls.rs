@@ -55,6 +55,7 @@ impl DavLockSystem for MemLs {
         deep: bool,
     ) -> LsFuture<'_, Result<DavLock, DavLock>> {
         let inner = &mut *self.0.lock().unwrap();
+        remove_expired_locks(&mut inner.tree, tree::ROOT_ID, SystemTime::now());
 
         // any locks in the path?
         let rc = check_locks_to_path(&inner.tree, path, None, true, &Vec::new(), shared);
@@ -93,6 +94,7 @@ impl DavLockSystem for MemLs {
 
     fn unlock(&'_ self, path: &DavPath, token: &str) -> LsFuture<'_, Result<(), ()>> {
         let inner = &mut *self.0.lock().unwrap();
+        remove_expired_locks(&mut inner.tree, tree::ROOT_ID, SystemTime::now());
         let node_id = match lookup_lock(&inner.tree, path, token) {
             None => {
                 trace!("unlock: {token} not found at {path}");
@@ -120,6 +122,7 @@ impl DavLockSystem for MemLs {
     ) -> LsFuture<'_, Result<DavLock, ()>> {
         trace!("refresh lock {token}");
         let inner = &mut *self.0.lock().unwrap();
+        remove_expired_locks(&mut inner.tree, tree::ROOT_ID, SystemTime::now());
         let node_id = match lookup_lock(&inner.tree, path, token) {
             None => {
                 trace!("lock not found");
@@ -144,7 +147,8 @@ impl DavLockSystem for MemLs {
         deep: bool,
         submitted_tokens: &[String],
     ) -> LsFuture<'_, Result<(), DavLock>> {
-        let inner = &*self.0.lock().unwrap();
+        let inner = &mut *self.0.lock().unwrap();
+        remove_expired_locks(&mut inner.tree, tree::ROOT_ID, SystemTime::now());
         let _st = submitted_tokens;
         let rc = check_locks_to_path(
             &inner.tree,
@@ -178,16 +182,29 @@ impl DavLockSystem for MemLs {
     }
 
     fn discover(&'_ self, path: &DavPath) -> LsFuture<'_, Vec<DavLock>> {
-        let inner = &*self.0.lock().unwrap();
+        let inner = &mut *self.0.lock().unwrap();
+        remove_expired_locks(&mut inner.tree, tree::ROOT_ID, SystemTime::now());
         future::ready(list_locks(&inner.tree, path)).boxed()
     }
 
     fn delete(&'_ self, path: &DavPath) -> LsFuture<'_, Result<(), ()>> {
         let inner = &mut *self.0.lock().unwrap();
+        remove_expired_locks(&mut inner.tree, tree::ROOT_ID, SystemTime::now());
         if let Some(node_id) = lookup_node(&inner.tree, path) {
             inner.tree.delete_subtree(node_id).ok();
         }
         future::ready(Ok(())).boxed()
+    }
+}
+
+fn remove_expired_locks(tree: &mut Tree, node_id: u64, now: SystemTime) {
+    if let Ok(locks) = tree.get_node_mut(node_id) {
+        locks.retain(|lock| lock.timeout_at.is_none_or(|timeout_at| timeout_at > now));
+    }
+    if let Ok(children) = tree.get_children(node_id) {
+        for (_, child_id) in children {
+            remove_expired_locks(tree, child_id, now);
+        }
     }
 }
 
@@ -397,4 +414,28 @@ fn get_child(tree: &Tree, node_id: u64, seg: &[u8]) -> FsResult<u64> {
         return Ok(node_id);
     }
     tree.get_child(node_id, seg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn locks_expire() {
+        let locks = MemLs::new();
+        let path = DavPath::new("/docs/a.txt").unwrap();
+        let lock = |seconds| {
+            let timeout = Some(Duration::from_secs(seconds));
+            locks.lock(&path, None, None, timeout, false, false)
+        };
+
+        lock(0).await.unwrap();
+        assert!(locks.discover(&path).await.is_empty());
+        assert!(locks.check(&path, None, true, false, &[]).await.is_ok());
+
+        lock(60).await.unwrap();
+        assert_eq!(locks.discover(&path).await.len(), 1);
+        assert!(locks.check(&path, None, true, false, &[]).await.is_err());
+        assert!(lock(60).await.is_err());
+    }
 }
